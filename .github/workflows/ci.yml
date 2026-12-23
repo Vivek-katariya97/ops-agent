@@ -1,0 +1,48 @@
+name: CI
+
+on: [push, pull_request]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: pip install -r requirements-dev.txt
+      - run: ruff check .
+      - run: pytest -q
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t ops-agent .
+      - name: App starts
+        run: |
+          docker run -d --name app -p 8501:8501 ops-agent
+          curl --retry 30 --retry-delay 1 --retry-all-errors -fsS localhost:8501/_stcore/health
+      - name: MCP server works inside the container
+        run: |
+          docker exec -i app python - <<'PY'
+          import asyncio
+          from langchain_core.language_models import FakeListChatModel
+          from ops_agent import database
+          from ops_agent.agent import open_agent
+
+          class Model(FakeListChatModel):
+              def bind_tools(self, tools, **kwargs):
+                  assert len(tools) == 6
+                  return self
+
+          async def main():
+              async with open_agent(Model(responses=["hello"]), database.create("data/check.db")) as agent:
+                  await agent.ask("t", "hi")
+                  assert (await agent.messages("t"))[-1].content == "hello"
+          asyncio.run(main())
+          PY
+      - if: failure()
+        run: docker logs app
