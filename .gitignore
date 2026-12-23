@@ -11,3 +11,7 @@ venv/
 data/
 *.db
 *.db-*
+
+# Unfinished evaluation runs
+evals/results.json
+evals/RESULTS.md
