@@ -28,6 +28,13 @@ def run_query(sql: str) -> dict:
 
 
 @mcp.tool(annotations=READ)
+def check_order(order_id: int) -> dict:
+    """Get an order's customer, status and total, and whether it can be refunded or cancelled.
+    Always call this, and wait for the result, before refund_order or cancel_order."""
+    return operations.check_order(DB, order_id)
+
+
+@mcp.tool(annotations=READ)
 def read_policies() -> str:
     """Read the rules for refunds, cancellations and tickets. Check them before suggesting a change."""
     return operations.policies()

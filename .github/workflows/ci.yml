@@ -35,7 +35,7 @@ jobs:
 
           class Model(FakeListChatModel):
               def bind_tools(self, tools, **kwargs):
-                  assert len(tools) == 6
+                  assert len(tools) == 7
                   return self
 
           async def main():

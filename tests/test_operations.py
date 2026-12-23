@@ -77,6 +77,28 @@ def test_gold_customers_get_longer(db):
     assert "Refunded" in operations.refund_order(db, order, 5, "late")
 
 
+def test_check_order_agrees_with_what_is_allowed(db):
+    """For every order, the advice given to the model must match what the change tools really do."""
+    first, last = operations.query(db, "SELECT MIN(id), MAX(id) FROM orders")["rows"][0]
+    for order in range(first, last + 1):
+        advice = operations.check_order(db, order)
+        left = advice["total"] - advice["already_refunded"]
+        refund_ok, cancel_ok = (tried(db, operations.refund_order, order, max(left, 1), "x"),
+                                tried(db, operations.cancel_order, order))
+        assert refund_ok == advice["refund"].startswith("Allowed"), advice
+        assert cancel_ok == advice["cancel"].startswith("Allowed"), advice
+    with pytest.raises(NotAllowed):
+        operations.check_order(db, 1)
+
+
+def tried(db, change, *args) -> bool:
+    try:
+        change(db, *args)
+        return True
+    except NotAllowed:
+        return False
+
+
 def test_only_processing_orders_can_be_cancelled(db):
     order, _ = find(db, "status = 'processing'")
     operations.cancel_order(db, order)

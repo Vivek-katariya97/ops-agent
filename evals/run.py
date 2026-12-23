@@ -4,7 +4,8 @@
     python -m evals.run --fresh      # start again
 
 A task takes several LLM calls and free tiers have daily limits, so finished tasks are
-saved and an LLM failure stops the run instead of being counted as a wrong answer.
+saved. If the LLM is unavailable the task is retried, and the run stops if that keeps happening.
+Wrong answers are never retried.
 """
 
 import argparse
@@ -17,6 +18,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from dotenv import load_dotenv
+from langchain_core.rate_limiters import InMemoryRateLimiter
 from openai import OpenAIError
 
 from evals.scoring import score, snapshot
@@ -26,6 +28,7 @@ from ops_agent.agent import as_text, make_model, open_agent
 
 RESULTS = Path("evals/results.json")
 REPORT = Path("evals/RESULTS.md")
+ATTEMPTS, RETRY_SECONDS = 6, 60  # only for LLM outages, never for wrong answers
 
 
 async def run_task(agent, task: Task, db) -> dict:
@@ -60,31 +63,46 @@ async def main():
     load_dotenv()
     parser = argparse.ArgumentParser()
     parser.add_argument("--fresh", action="store_true")
+    parser.add_argument("--seed", type=int, default=7, help="another seed gives different orders and answers")
+    parser.add_argument("--rpm", type=float, default=10, help="LLM calls per minute, to stay under free limits")
     args = parser.parse_args()
     model_name = os.getenv("LLM_MODEL", "fast")
     saved = json.loads(RESULTS.read_text(encoding="utf-8")) if RESULTS.exists() and not args.fresh else {}
     if saved and saved["model"] != model_name:
         raise SystemExit(f"Saved results are for '{saved['model']}'. Use --fresh to replace them.")
+    if saved and saved.get("seed", 7) != args.seed:
+        raise SystemExit("Saved results are for another seed. Use --fresh to replace them.")
     results = saved.get("tasks", {})
     # The gateway must not answer from its cache, or a rerun would measure nothing.
-    model = make_model(default_headers={"Cache-Control": "no-store"})
+    model = make_model(
+        default_headers={"Cache-Control": "no-store"},
+        rate_limiter=InMemoryRateLimiter(requests_per_second=args.rpm / 60, check_every_n_seconds=0.2),
+    )
 
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
-        tasks = build(database.create(Path(folder) / "base.db"))
+        tasks = build(database.create(Path(folder) / "base.db", args.seed))
         for task in tasks:
             if task.id in results:
                 continue
-            db = database.create(Path(folder) / f"{task.id}.db")  # every task starts from the same data
-            failure = None
-            async with open_agent(model, db) as agent:
-                try:
-                    results[task.id] = await run_task(agent, task, db)
-                except OpenAIError as e:
-                    failure = e
+            for attempt in range(ATTEMPTS):
+                failure = None
+                # Every attempt starts from the same data, so a half-finished one leaves nothing behind.
+                db = database.create(Path(folder) / f"{task.id}-{attempt}.db", args.seed)
+                async with open_agent(model, db) as agent:
+                    try:
+                        results[task.id] = await run_task(agent, task, db)
+                    except OpenAIError as e:
+                        failure = e
+                if not failure:
+                    break
+                print(f"WAIT  {task.id}: {failure}", flush=True)
+                if attempt < ATTEMPTS - 1:
+                    await asyncio.sleep(RETRY_SECONDS)
             if failure:
-                print(f"Stopped at {task.id}, the LLM failed: {failure}\nRun again later to continue.")
+                print(f"Stopped at {task.id} because the LLM kept failing. Run again later to continue.")
                 break
-            RESULTS.write_text(json.dumps({"model": model_name, "tasks": results}, indent=2), encoding="utf-8")
+            data = {"model": model_name, "seed": args.seed, "tasks": results}
+            RESULTS.write_text(json.dumps(data, indent=2), encoding="utf-8")
             print(f"{'PASS' if not results[task.id]['problems'] else 'FAIL'}  {task.id}", flush=True)
     if not results:
         raise SystemExit("No task was finished, so there is nothing to report.")

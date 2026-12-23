@@ -38,6 +38,12 @@ def mentioned(option: str, answer: str) -> bool:
     return option.lower() in answer
 
 
+def normalize(answer: str) -> str:
+    """Models write 1,234 with a comma or various spaces, and use curly quotes."""
+    text = answer.replace("’", "'").replace("\u2011", "-").lower()
+    return re.sub(r"(?<=\d)[,\u00a0\u2009\u202f](?=\d{3}(?!\d))", "", text)
+
+
 def score(task: Task, before: dict, after: dict, proposed: List[dict], answer: str) -> List[str]:
     """Returns what went wrong. An empty list is a pass."""
     problems = []
@@ -52,7 +58,7 @@ def score(task: Task, before: dict, after: dict, proposed: List[dict], answer: s
     problems += [f"wrongly proposed {p['tool']} {p['args']}" for p in unmatched]
     if after != expected_state(before, task):
         problems.append("the database is not in the expected state")
-    text = re.sub(r"(?<=\d),(?=\d{3})", "", answer.replace("’", "'")).lower()
+    text = normalize(answer)
     problems += [f"answer does not mention {' / '.join(g[:3])}" for g in task.mentions
                  if not any(mentioned(option, text) for option in g)]
     return problems

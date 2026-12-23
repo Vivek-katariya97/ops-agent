@@ -95,15 +95,52 @@ def _required(text: str, name: str) -> str:
     return text.strip()
 
 
+def _refund_problem(order: sqlite3.Row) -> str | None:
+    """Why nothing at all can be refunded on this order, if that is the case."""
+    if order["status"] != "delivered":
+        return f"Order {order['id']} is {order['status']}. Only delivered orders can be refunded."
+    days = REFUND_DAYS[order["tier"]]
+    if date.fromisoformat(order["delivered_date"]) + timedelta(days=days) < TODAY:
+        return f"Order {order['id']} was delivered on {order['delivered_date']}, more than {days} days ago."
+    if order["refunded"] >= order["total"]:
+        return f"Order {order['id']} has already been refunded in full (${order['refunded']})."
+    return None
+
+
+def check_order(path, order_id: int) -> dict:
+    """The facts about an order and what the rules allow, worked out in code."""
+    db = sqlite3.connect(f"{Path(path).absolute().as_uri()}?mode=ro", uri=True)
+    db.row_factory = sqlite3.Row
+    try:
+        order = _order(db, order_id)
+        customer = db.execute("SELECT name FROM customers WHERE id = ?", (order["customer_id"],)).fetchone()[0]
+    finally:
+        db.close()
+    problem = _refund_problem(order)
+    left = 0 if problem else order["total"] - order["refunded"]
+    needs_manager = left > 0 and order["refunded"] + left > REFUND_LIMIT
+    if problem:
+        refund = f"Not allowed. {problem}"
+    elif needs_manager:
+        refund = (f"${left} is left. Refunding all of it needs a manager: open a high priority ticket and issue no "
+                  f"refund, not even part of it. A smaller refund is only for someone who asked for a smaller amount.")
+    else:
+        refund = f"Allowed, up to ${left}."
+    return {
+        "order_id": order_id, "customer_id": order["customer_id"], "customer": customer, "tier": order["tier"],
+        "status": order["status"], "order_date": order["order_date"], "delivered_date": order["delivered_date"],
+        "total": order["total"], "already_refunded": order["refunded"], "refund": refund,
+        "cancel": "Allowed." if order["status"] == "processing"
+                  else f"Not allowed. The order is {order['status']}. Only processing orders can be cancelled.",
+    }
+
+
 def refund_order(path, order_id: int, amount: int, reason: str) -> str:
     reason = _required(reason, "A reason")
     with _write(path) as db:
         order = _order(db, order_id)
-        if order["status"] != "delivered":
-            raise NotAllowed(f"Order {order_id} is {order['status']}. Only delivered orders can be refunded.")
-        days = REFUND_DAYS[order["tier"]]
-        if date.fromisoformat(order["delivered_date"]) + timedelta(days=days) < TODAY:
-            raise NotAllowed(f"Order {order_id} was delivered on {order['delivered_date']}, more than {days} days ago.")
+        if problem := _refund_problem(order):
+            raise NotAllowed(problem)
         if amount <= 0:
             raise NotAllowed("The amount must be positive")
         if amount > REFUND_LIMIT:

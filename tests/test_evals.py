@@ -1,15 +1,31 @@
 """Check the tasks themselves: a perfect agent must pass them all, a useless one must not."""
 
 import asyncio
+import shutil
 from collections import Counter
 
 import pytest
 from langchain_core.messages import AIMessage
 
 from evals import run
-from evals.scoring import mentioned
+from evals.scoring import mentioned, normalize
 from evals.tasks import build
+from ops_agent import database, server
 from tests.helpers import ScriptedModel, local_agent
+
+HELD_OUT_SEED = 8
+
+
+def test_held_out_tasks_are_solvable(tmp_path, monkeypatch):
+    """The second data set must be just as fair as the first."""
+    base = database.create(tmp_path / "base.db", HELD_OUT_SEED)
+    held_out = build(base)
+    assert len(held_out) == 50
+    for task in held_out:
+        db = tmp_path / f"{task.id}.db"
+        shutil.copy(base, db)
+        monkeypatch.setattr(server, "DB", str(db))
+        assert play(perfect(task), task, db)["problems"] == [], task
 
 
 @pytest.fixture(scope="module")
@@ -60,6 +76,11 @@ def test_unrequested_changes_fail(tasks, db):
 ])
 def test_numbers_must_match_exactly(text, found):
     assert mentioned("420", text) is found
+
+
+@pytest.mark.parametrize("text", ["$12,345", "$12\u202f345.00", "12\u00a0345"])
+def test_thousands_separators(text):
+    assert mentioned("12345", normalize(text))
 
 
 def test_report_shows_unfinished_runs():
